@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""check: run a repository's checks at a tier (docs/TIERS.md).
+
+Usage: check [TIER] [--base REF] [--config FILE] [--clean] [--dry-run] [--fail-fast]
+             [--min-only] [--harden-body]
+
+  TIER           --quick, --full, --deep, or any tier name in the config as --<name>.
+                 With none, the minimum tier for the changed paths is run.
+  --base REF     what the change is compared with (default: `base` in the config, else origin/main)
+  --config FILE  default: tiers.toml at the top of the repository
+  --clean        refuse to run with uncommitted changes (the checker uses this)
+  --dry-run      print what would run and run nothing
+  --fail-fast    stop at the first step that fails (default: run every step, report all)
+  --min-only     print the minimum tier and why, and exit
+  --harden-body  print the body of a harden issue for what this tier does not run, and exit
+
+The minimum tier is the highest `min` of the rules in the config that match a changed path. A tier
+below the minimum is refused (exit 2). A tier includes the steps of the tiers below it.
+
+Exit: 0 every step passed; 1 a step failed; 2 refused or misused.
+"""
+import fnmatch
+import shlex
+import subprocess
+import sys
+import time
+import tomllib
+from pathlib import Path
+
+
+def die(msg, code=2):
+    print(f"check: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def git(*args, cwd=None, ok=(0,)):
+    p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    if p.returncode not in ok:
+        die(f"git {' '.join(args)} failed: {p.stderr.strip()}")
+    return p.stdout.strip()
+
+
+def changed_paths(root, base):
+    """Paths that differ from the base branch, plus uncommitted and untracked ones."""
+    paths = set()
+    if base:
+        found = subprocess.run(["git", "merge-base", base, "HEAD"], cwd=root, capture_output=True, text=True)
+        if found.returncode != 0:
+            die(f"cannot compare with {base!r} (fetch it, or pass --base): {found.stderr.strip()}")
+        paths.update(git("diff", "--name-only", found.stdout.strip(), "HEAD", cwd=root).splitlines())
+    paths.update(git("diff", "--name-only", "HEAD", cwd=root).splitlines())
+    paths.update(git("ls-files", "--others", "--exclude-standard", cwd=root).splitlines())
+    return sorted(p for p in paths if p)
+
+
+def matches(path, pattern):
+    """`*` matches across `/`, so `crates/auth/*` covers everything below crates/auth."""
+    return fnmatch.fnmatchcase(path, pattern)
+
+
+def minimum_tier(config, order, paths):
+    """The highest `min` among rules matching a changed path, with the rule and path that set it."""
+    best, why = order[0], None
+    for n, rule in enumerate(config.get("rules", []), 1):
+        tier = rule.get("min")
+        if tier not in order:
+            die(f"rule {n} in the config has min = {tier!r}, which is not a tier ({', '.join(order)})")
+        hit = next((p for p in paths for pat in rule.get("paths", []) if matches(p, pat)), None)
+        if hit and order.index(tier) > order.index(best):
+            best, why = tier, (hit, rule.get("why", f"rule {n}"))
+    return best, why
+
+
+def packages(config, paths):
+    """Package names touched, from `package_dirs` globs such as "crates/*"."""
+    names = []
+    for glob in config.get("package_dirs", []):
+        depth = glob.count("/") + 1
+        for p in paths:
+            parts = p.split("/")
+            if len(parts) > depth and matches("/".join(parts[:depth]), glob) and parts[depth - 1] not in names:
+                names.append(parts[depth - 1])
+    return names
+
+
+def steps_for(config, order, tier):
+    out = []
+    for t in order[: order.index(tier) + 1]:
+        for s in config["tiers"][t].get("steps", []):
+            if "name" not in s or "run" not in s:
+                die(f"a step of tier {t!r} needs both name and run")
+            out.append((t, s["name"], s["run"]))
+    return out
+
+
+def expand(run, pkgs, flag):
+    """Fill {packages}. A step that needs packages when none changed is skipped (returns None)."""
+    if "{packages}" not in run:
+        return run
+    if not pkgs:
+        return None
+    return run.replace("{packages}", " ".join(flag.replace("{}", shlex.quote(p)) for p in pkgs))
+
+
+def harden_body(config, order, tier, sha):
+    lines = [f"Merged as a spike on `{tier}` at `{sha}`. To harden it, a PR on which a higher tier is green.", "", "## Not run", ""]
+    skipped = order[order.index(tier) + 1 :]
+    for t in skipped:
+        for s in config["tiers"][t].get("steps", []):
+            lines.append(f"- [ ] `{t}`: {s['name']} (`{s['run']}`)")
+    if not skipped:
+        lines.append("- nothing: every tier ran")
+    lines += ["", "## Also needed", ""]
+    lines += [f"- [ ] {item}" for item in config.get("harden", [])] or ["- nothing listed under `harden` in the config"]
+    return "\n".join(lines)
+
+
+def main(argv):
+    opts = {"base": None, "config": None, "clean": False, "dry": False, "fail_fast": False, "min_only": False, "harden": False}
+    asked = None
+    args = list(argv)
+    while args:
+        a = args.pop(0)
+        if a in ("-h", "--help"):
+            print(__doc__)
+            return 0
+        if a in ("--base", "--config"):
+            if not args:
+                die(f"{a} needs a value")
+            opts[a[2:]] = args.pop(0)
+        elif a == "--clean":
+            opts["clean"] = True
+        elif a == "--dry-run":
+            opts["dry"] = True
+        elif a == "--fail-fast":
+            opts["fail_fast"] = True
+        elif a == "--min-only":
+            opts["min_only"] = True
+        elif a == "--harden-body":
+            opts["harden"] = True
+        elif a.startswith("--") and asked is None:
+            asked = a[2:]
+        else:
+            die(f"unknown argument {a} (see --help)")
+
+    inside = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    if inside.returncode != 0:
+        die("not inside a git repository")
+    root = Path(inside.stdout.strip())
+    cfg_path = Path(opts["config"]) if opts["config"] else root / "tiers.toml"
+    if not cfg_path.is_file():
+        die(f"no config at {cfg_path} (copy tiers.example.toml there)")
+    try:
+        config = tomllib.loads(cfg_path.read_text())
+    except tomllib.TOMLDecodeError as e:
+        die(f"{cfg_path}: {e}")
+    order = config.get("order") or []
+    if not order or any(t not in config.get("tiers", {}) for t in order):
+        die("the config needs `order = [...]` and a [tiers.<name>] table for each name in it")
+    if asked is not None and asked not in order:
+        die(f"--{asked} is not a tier; the tiers are {', '.join('--' + t for t in order)}")
+
+    sha = git("rev-parse", "--short", "HEAD", cwd=root)
+    dirty = bool(git("status", "--porcelain", cwd=root))
+    if opts["clean"] and dirty:
+        die("--clean: there are uncommitted changes; a result must name one commit")
+
+    base = opts["base"] or config.get("base", "origin/main")
+    paths = changed_paths(root, base)
+    floor, why = minimum_tier(config, order, paths)
+    reason = f"{why[0]} ({why[1]})" if why else "no rule matched the changed paths"
+    if opts["min_only"]:
+        print(f"{floor}: {reason}")
+        return 0
+    tier = asked or floor
+    if order.index(tier) < order.index(floor):
+        die(f"--{tier} is below the minimum tier for this change, {floor}: {reason}. Run --{floor}, or with no tier.")
+    if opts["harden"]:
+        print(harden_body(config, order, tier, sha))
+        return 0
+
+    pkgs = packages(config, paths)
+    flag = config.get("package_flag", "-p {}")
+    plan = [(t, name, expand(run, pkgs, flag)) for t, name, run in steps_for(config, order, tier)]
+    where = f"{sha}{' + uncommitted changes' if dirty else ''}"
+    print(f"check: tier {tier} on {where}; minimum {floor}: {reason}; {len(paths)} changed path(s)")
+
+    failed, ran, skipped = [], 0, []
+    for t, name, run in plan:
+        if run is None:
+            skipped.append(name)
+            print(f"==> [{t}] {name}: skipped, no package changed")
+            continue
+        print(f"==> [{t}] {name}: {run}", flush=True)
+        if opts["dry"]:
+            continue
+        start = time.monotonic()
+        code = subprocess.run(run, shell=True, cwd=root).returncode
+        ran += 1
+        took = time.monotonic() - start
+        if code != 0:
+            failed.append(name)
+            print(f"    FAILED (exit {code}, {took:.0f} s)")
+            if opts["fail_fast"]:
+                break
+        else:
+            print(f"    ok ({took:.0f} s)")
+
+    not_run = ", ".join(order[order.index(tier) + 1 :]) or "nothing"
+    if opts["dry"]:
+        print(f"check: dry run of {tier} on {where} (minimum {floor}; not run: {not_run})")
+        return 0
+    if failed:
+        print(f"check: {tier} RED on {where}: {', '.join(failed)} failed (minimum {floor}; not run: {not_run})")
+        return 1
+    if ran == 0:
+        print(f"check: {tier} ran no steps on {where}: that is not a green")
+        return 1
+    print(f"check: {tier} green on {where} (minimum {floor}; not run: {not_run})")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,45 @@
+# clippy.toml: project rules as lints, on stable Rust (docs/LINTS.md).
+# Put it at the top of the workspace. `cargo clippy -- -D warnings` turns a hit into a failure.
+# Every entry says what to use instead. Replace the `your_crate::...` paths with your own.
+#
+# The panic family is not set here but in Cargo.toml:
+#
+#   [workspace.lints.clippy]
+#   unwrap_used = "deny"
+#   expect_used = "deny"
+#   panic = "deny"
+#   todo = "deny"
+#   dbg_macro = "deny"
+#
+# and tests opt out with  #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)].
+
+disallowed-methods = [
+  # Time that a test cannot control.
+  { path = "std::time::SystemTime::now", reason = "use the injected clock, so a test can set the time" },
+  { path = "std::time::Instant::now", reason = "use the injected clock, so a test can set the time" },
+
+  # Blocking an async worker thread.
+  { path = "std::thread::sleep", reason = "use the async runtime's sleep; this blocks a worker thread" },
+
+  # Leaving the process without cleaning up.
+  { path = "std::process::exit", reason = "return an error to main, so that shutdown runs" },
+
+  # Environment read all over the code instead of once at start.
+  { path = "std::env::var", reason = "read configuration once in the config module and pass it down" },
+
+  # One implementation of each action: everything writes through the commit function.
+  # { path = "your_crate::store::Store::put_raw", reason = "use your_crate::commit, which checks the role and writes the audit record" },
+]
+
+disallowed-types = [
+  # A lock that poisons, held across an await by mistake.
+  # { path = "std::sync::Mutex", reason = "use the project's lock wrapper" },
+]
+
+disallowed-macros = [
+  { path = "std::println", reason = "use the logger: a server's standard output is not a log" },
+  { path = "std::eprintln", reason = "use the logger" },
+]
+
+# A function with this many lines is doing more than one thing.
+too-many-lines-threshold = 120
