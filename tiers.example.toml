@@ -1,0 +1,75 @@
+# tiers.toml: what `bin/check` runs at each tier, and which changes need which tier.
+# Copy to the top of a repository as tiers.toml and edit. See docs/TIERS.md.
+
+# Lowest first. A tier runs the steps of the tiers before it, then its own.
+order = ["quick", "full", "deep"]
+
+# What a change is compared with to find its changed paths.
+base = "origin/main"
+
+# Where packages live, for {packages} in a step: a change under crates/foo/ gives the package "foo".
+# A step that uses {packages} is skipped when no package changed.
+package_dirs = ["crates/*"]
+package_flag = "-p {}"
+
+# What a harden issue asks for besides the steps not run (docs/TIERS.md, "A spike").
+harden = [
+  "A use case for the feature, with an API runner (docs/USE-CASES.md)",
+  "Every new write is an operation in the stateful test (docs/STATEFUL.md)",
+  "No new allow-list entries for a lint",
+  "The README or the user's docs say what was built",
+]
+
+# quick: every PR. Under 5 minutes. "Did I break anyone else?"
+[tiers.quick]
+steps = [
+  { name = "format",            run = "cargo fmt --all --check" },
+  { name = "lints",             run = "cargo clippy --workspace --all-targets --locked -- -D warnings" },
+  { name = "screen: types",     run = "pnpm --dir ui run typecheck" },
+  { name = "screen: lint",      run = "pnpm --dir ui exec eslint ." },
+  { name = "screen: unit",      run = "pnpm --dir ui run test" },
+  { name = "tests of what changed", run = "cargo test --locked {packages}" },
+  { name = "screen: smoke",     run = "tools/e2e.sh --smoke" },
+]
+
+# full: before a merge that touches a risky path, and before a milestone. Under 30 minutes.
+[tiers.full]
+steps = [
+  { name = "all tests",         run = "cargo test --workspace --locked" },
+  { name = "stateful: records", run = "PROPTEST_CASES=256 cargo test --locked --test records_state_machine" },
+  { name = "use cases: API",    run = "tools/usecases.sh --api" },
+  { name = "screen: all specs", run = "tools/e2e.sh" },
+  { name = "advisories",        run = "cargo deny check" },
+]
+
+# deep: nightly and at a milestone. Hours.
+[tiers.deep]
+steps = [
+  { name = "stateful: long",    run = "PROPTEST_CASES=20000 cargo test --locked --test records_state_machine" },
+  { name = "scale and soak",    run = "tools/soak.sh" },
+  { name = "use cases: screen", run = "tools/usecases.sh --ui" },
+  { name = "the walk",          run = "tools/walk.sh" },
+]
+
+# The minimum tier for a change is the highest `min` of the rules that match one of its paths.
+# `*` matches across `/`: "crates/auth/*" covers everything below crates/auth.
+
+[[rules]]
+paths = ["crates/auth/*", "crates/roles/*", "crates/approval/*"]
+min = "full"
+why = "sign-in, roles and approvals"
+
+[[rules]]
+paths = ["crates/records/*", "crates/undo/*", "crates/audit/*"]
+min = "full"
+why = "the code every write goes through"
+
+[[rules]]
+paths = ["crates/wire/*", "migrations/*", "*.proto"]
+min = "full"
+why = "a format another build or machine reads"
+
+[[rules]]
+paths = ["tiers.toml", "clippy.toml", "ui/eslint.config.js", "tools/e2e.sh", "tools/usecases.sh"]
+min = "full"
+why = "the checks themselves"
